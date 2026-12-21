@@ -138,6 +138,10 @@ public class Main {
       writePushResponse(arguments, outputStream, true);
     } else if ("LRANGE".equals(command) && arguments.size() == 4) {
       writeLrangeResponse(arguments, outputStream);
+    } else if ("LLEN".equals(command) && arguments.size() == 2) {
+      List<byte[]> list = snapshotList(new ByteArrayKey(arguments.get(1)));
+      outputStream.write((":" + (list == null ? 0 : list.size()) + "\r\n")
+          .getBytes(StandardCharsets.US_ASCII));
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
@@ -146,6 +150,8 @@ public class Main {
       writeError("wrong number of arguments for 'get' command", outputStream);
     } else if ("LRANGE".equals(command)) {
       writeError("wrong number of arguments for 'lrange' command", outputStream);
+    } else if ("LLEN".equals(command)) {
+      writeError("wrong number of arguments for 'llen' command", outputStream);
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
     }
