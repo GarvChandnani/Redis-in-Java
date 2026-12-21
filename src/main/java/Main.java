@@ -3,6 +3,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -208,26 +210,40 @@ public class Main {
 
   private static void writeBlpopResponse(List<byte[]> arguments, OutputStream outputStream)
       throws IOException {
-    double timeoutSeconds;
+    BigDecimal timeoutSeconds;
     try {
-      timeoutSeconds = Double.parseDouble(
-          new String(arguments.get(2), StandardCharsets.US_ASCII));
+      timeoutSeconds = new BigDecimal(new String(arguments.get(2), StandardCharsets.US_ASCII));
     } catch (NumberFormatException e) {
       writeError("timeout is not a float or out of range", outputStream);
       return;
     }
-    if (timeoutSeconds != 0) {
-      writeError("only an indefinite timeout is supported for BLPOP", outputStream);
+    if (timeoutSeconds.signum() < 0) {
+      writeError("timeout must be non-negative", outputStream);
       return;
     }
 
-    byte[] value = waitForListValue(new ByteArrayKey(arguments.get(1)));
+    long timeoutNanos = 0;
+    if (timeoutSeconds.signum() > 0) {
+      BigDecimal timeoutNanosValue = timeoutSeconds
+          .movePointRight(9)
+          .setScale(0, RoundingMode.CEILING);
+      timeoutNanos = timeoutNanosValue.compareTo(BigDecimal.valueOf(Long.MAX_VALUE)) > 0
+          ? Long.MAX_VALUE
+          : timeoutNanosValue.longValue();
+    }
+
+    byte[] value = waitForListValue(new ByteArrayKey(arguments.get(1)), timeoutNanos);
+    if (value == null) {
+      outputStream.write("*-1\r\n".getBytes(StandardCharsets.US_ASCII));
+      return;
+    }
     outputStream.write("*2\r\n".getBytes(StandardCharsets.US_ASCII));
     writeBulkString(arguments.get(1), outputStream);
     writeBulkString(value, outputStream);
   }
 
-  private static byte[] waitForListValue(ByteArrayKey key) throws IOException {
+  private static byte[] waitForListValue(ByteArrayKey key, long timeoutNanos) throws IOException {
+    long startedAt = System.nanoTime();
     ListState state = LISTS.computeIfAbsent(key, ignored -> new ListState());
     synchronized (state) {
       dispatchWaitingClients(state);
@@ -239,7 +255,19 @@ public class Main {
       state.waiters.addLast(waiter);
       while (!waiter.completed) {
         try {
-          state.wait();
+          if (timeoutNanos == 0) {
+            state.wait();
+          } else {
+            long remainingNanos = timeoutNanos - (System.nanoTime() - startedAt);
+            if (remainingNanos <= 0) {
+              state.waiters.remove(waiter);
+              return null;
+            }
+            long remainingMillis = TimeUnit.NANOSECONDS.toMillis(remainingNanos);
+            int remainingNanosPart = (int) (remainingNanos
+                - TimeUnit.MILLISECONDS.toNanos(remainingMillis));
+            state.wait(remainingMillis, remainingNanosPart);
+          }
         } catch (InterruptedException e) {
           if (waiter.completed) {
             Thread.currentThread().interrupt();
