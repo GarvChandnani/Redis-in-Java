@@ -156,6 +156,8 @@ public class Main {
       writeTypeResponse(arguments.get(1), outputStream);
     } else if ("XADD".equals(command)) {
       writeXaddResponse(arguments, outputStream);
+    } else if ("XRANGE".equals(command) && arguments.size() == 4) {
+      writeXrangeResponse(arguments, outputStream);
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
@@ -174,6 +176,8 @@ public class Main {
       writeError("wrong number of arguments for 'type' command", outputStream);
     } else if ("XADD".equals(command)) {
       writeError("wrong number of arguments for 'xadd' command", outputStream);
+    } else if ("XRANGE".equals(command)) {
+      writeError("wrong number of arguments for 'xrange' command", outputStream);
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
     }
@@ -262,6 +266,50 @@ public class Main {
         ? acceptedId.get().toString().getBytes(StandardCharsets.US_ASCII)
         : id;
     writeBulkString(responseId, outputStream);
+  }
+
+  private static void writeXrangeResponse(List<byte[]> arguments, OutputStream outputStream)
+      throws IOException {
+    StreamId start;
+    StreamId end;
+    try {
+      start = StreamId.parseRangeBoundary(arguments.get(2), false);
+      end = StreamId.parseRangeBoundary(arguments.get(3), true);
+    } catch (NumberFormatException e) {
+      writeError("Invalid stream ID specified as stream command argument", outputStream);
+      return;
+    }
+
+    List<StreamEntry> entries = snapshotStream(new ByteArrayKey(arguments.get(1)));
+    List<StreamEntry> matchingEntries = new ArrayList<>();
+    if (entries != null) {
+      for (StreamEntry entry : entries) {
+        if (entry.id.compareTo(start) >= 0 && entry.id.compareTo(end) <= 0) {
+          matchingEntries.add(entry);
+        }
+      }
+    }
+
+    outputStream.write(("*" + matchingEntries.size() + "\r\n")
+        .getBytes(StandardCharsets.US_ASCII));
+    for (StreamEntry entry : matchingEntries) {
+      outputStream.write("*2\r\n".getBytes(StandardCharsets.US_ASCII));
+      writeBulkString(entry.id.toString().getBytes(StandardCharsets.US_ASCII), outputStream);
+      outputStream.write(("*" + entry.fields.size() + "\r\n")
+          .getBytes(StandardCharsets.US_ASCII));
+      for (byte[] field : entry.fields) {
+        writeBulkString(field, outputStream);
+      }
+    }
+  }
+
+  private static List<StreamEntry> snapshotStream(ByteArrayKey key) {
+    AtomicReference<List<StreamEntry>> snapshot = new AtomicReference<>();
+    STREAMS.computeIfPresent(key, (ignored, entries) -> {
+      snapshot.set(new ArrayList<>(entries));
+      return entries;
+    });
+    return snapshot.get();
   }
 
   private static void writeLpopResponse(List<byte[]> arguments, OutputStream outputStream)
@@ -568,6 +616,17 @@ public class Main {
         throw new NumberFormatException("Invalid stream ID");
       }
       return new StreamId(parseMillisecondsTime(millisecondsTime), new BigInteger(sequenceNumber));
+    }
+
+    private static StreamId parseRangeBoundary(byte[] id, boolean isEnd) {
+      String text = new String(id, StandardCharsets.US_ASCII);
+      if (text.indexOf('-') == -1) {
+        BigInteger sequenceNumber = isEnd
+            ? BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
+            : BigInteger.ZERO;
+        return new StreamId(parseMillisecondsTime(text), sequenceNumber);
+      }
+      return parse(id);
     }
 
     private static BigInteger parseMillisecondsTime(String value) {
