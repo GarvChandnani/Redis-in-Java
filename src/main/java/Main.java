@@ -133,7 +133,9 @@ public class Main {
         writeBulkString(storedValue.value, outputStream);
       }
     } else if ("RPUSH".equals(command)) {
-      writeRpushResponse(arguments, outputStream);
+      writePushResponse(arguments, outputStream, false);
+    } else if ("LPUSH".equals(command)) {
+      writePushResponse(arguments, outputStream, true);
     } else if ("LRANGE".equals(command) && arguments.size() == 4) {
       writeLrangeResponse(arguments, outputStream);
     } else if ("PING".equals(command)) {
@@ -196,10 +198,11 @@ public class Main {
     return snapshot.get();
   }
 
-  private static void writeRpushResponse(List<byte[]> arguments, OutputStream outputStream)
-      throws IOException {
+  private static void writePushResponse(
+      List<byte[]> arguments, OutputStream outputStream, boolean pushToHead) throws IOException {
     if (arguments.size() < 3) {
-      writeError("wrong number of arguments for 'rpush' command", outputStream);
+      String command = pushToHead ? "lpush" : "rpush";
+      writeError("wrong number of arguments for '" + command + "' command", outputStream);
       return;
     }
 
@@ -208,7 +211,11 @@ public class Main {
     LISTS.compute(key, (ignored, list) -> {
       List<byte[]> updatedList = list == null ? new ArrayList<>() : list;
       for (int i = 2; i < arguments.size(); i++) {
-        updatedList.add(arguments.get(i));
+        if (pushToHead) {
+          updatedList.add(0, arguments.get(i));
+        } else {
+          updatedList.add(arguments.get(i));
+        }
       }
       listLength.set(updatedList.size());
       return updatedList;
