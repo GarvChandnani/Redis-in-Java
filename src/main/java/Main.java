@@ -7,10 +7,15 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class Main {
+  private static final Map<ByteArrayKey, byte[]> STORE = new ConcurrentHashMap<>();
+
   public static void main(String[] args) throws IOException {
     System.out.println("Logs from your program will appear here!");
     try (ServerSocket serverSocket = new ServerSocket(6379)) {
@@ -110,10 +115,24 @@ public class Main {
       outputStream.write("+PONG\r\n".getBytes(StandardCharsets.US_ASCII));
     } else if ("ECHO".equals(command) && arguments.size() == 2) {
       writeBulkString(arguments.get(1), outputStream);
+    } else if ("SET".equals(command) && arguments.size() == 3) {
+      STORE.put(new ByteArrayKey(arguments.get(1)), arguments.get(2));
+      outputStream.write("+OK\r\n".getBytes(StandardCharsets.US_ASCII));
+    } else if ("GET".equals(command) && arguments.size() == 2) {
+      byte[] value = STORE.get(new ByteArrayKey(arguments.get(1)));
+      if (value == null) {
+        outputStream.write("$-1\r\n".getBytes(StandardCharsets.US_ASCII));
+      } else {
+        writeBulkString(value, outputStream);
+      }
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
       writeError("wrong number of arguments for 'echo' command", outputStream);
+    } else if ("SET".equals(command)) {
+      writeError("wrong number of arguments for 'set' command", outputStream);
+    } else if ("GET".equals(command)) {
+      writeError("wrong number of arguments for 'get' command", outputStream);
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
     }
@@ -127,5 +146,27 @@ public class Main {
 
   private static void writeError(String message, OutputStream outputStream) throws IOException {
     outputStream.write(("-ERR " + message + "\r\n").getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static final class ByteArrayKey {
+    private final byte[] value;
+
+    private ByteArrayKey(byte[] value) {
+      this.value = value.clone();
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      if (!(other instanceof ByteArrayKey)) {
+        return false;
+      }
+      ByteArrayKey otherKey = (ByteArrayKey) other;
+      return Arrays.equals(value, otherKey.value);
+    }
+
+    @Override
+    public int hashCode() {
+      return Arrays.hashCode(value);
+    }
   }
 }
