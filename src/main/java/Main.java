@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 public class Main {
   private static final Map<ByteArrayKey, StoredValue> STORE = new ConcurrentHashMap<>();
   private static final Map<ByteArrayKey, ListState> LISTS = new ConcurrentHashMap<>();
+  private static final Map<ByteArrayKey, List<StreamEntry>> STREAMS = new ConcurrentHashMap<>();
 
   public static void main(String[] args) throws IOException {
     System.out.println("Logs from your program will appear here!");
@@ -151,6 +152,8 @@ public class Main {
       writeBlpopResponse(arguments, outputStream);
     } else if ("TYPE".equals(command) && arguments.size() == 2) {
       writeTypeResponse(arguments.get(1), outputStream);
+    } else if ("XADD".equals(command)) {
+      writeXaddResponse(arguments, outputStream);
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
@@ -167,6 +170,8 @@ public class Main {
       writeError("wrong number of arguments for 'blpop' command", outputStream);
     } else if ("TYPE".equals(command)) {
       writeError("wrong number of arguments for 'type' command", outputStream);
+    } else if ("XADD".equals(command)) {
+      writeError("wrong number of arguments for 'xadd' command", outputStream);
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
     }
@@ -187,7 +192,28 @@ public class Main {
     if ("none".equals(type) && LISTS.containsKey(key)) {
       type = "list";
     }
+    if ("none".equals(type) && STREAMS.containsKey(key)) {
+      type = "stream";
+    }
     outputStream.write(("+" + type + "\r\n").getBytes(StandardCharsets.US_ASCII));
+  }
+
+  private static void writeXaddResponse(List<byte[]> arguments, OutputStream outputStream)
+      throws IOException {
+    if (arguments.size() < 5 || arguments.size() % 2 == 0) {
+      writeError("wrong number of arguments for 'xadd' command", outputStream);
+      return;
+    }
+
+    ByteArrayKey key = new ByteArrayKey(arguments.get(1));
+    byte[] id = arguments.get(2);
+    List<byte[]> fields = new ArrayList<>(arguments.subList(3, arguments.size()));
+    STREAMS.compute(key, (ignored, entries) -> {
+      List<StreamEntry> updatedEntries = entries == null ? new ArrayList<>() : entries;
+      updatedEntries.add(new StreamEntry(id, fields));
+      return updatedEntries;
+    });
+    writeBulkString(id, outputStream);
   }
 
   private static void writeLpopResponse(List<byte[]> arguments, OutputStream outputStream)
@@ -447,6 +473,16 @@ public class Main {
   private static final class BlockingWaiter {
     private byte[] value;
     private boolean completed;
+  }
+
+  private static final class StreamEntry {
+    private final byte[] id;
+    private final List<byte[]> fields;
+
+    private StreamEntry(byte[] id, List<byte[]> fields) {
+      this.id = id.clone();
+      this.fields = new ArrayList<>(fields);
+    }
   }
 
   private static final class StoredValue {
