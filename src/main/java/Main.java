@@ -210,11 +210,15 @@ public class Main {
     ByteArrayKey key = new ByteArrayKey(arguments.get(1));
     byte[] id = arguments.get(2);
     String idText = new String(id, StandardCharsets.US_ASCII);
-    boolean autoGenerateSequence = idText.endsWith("-*");
+    boolean autoGenerateId = "*".equals(idText);
+    boolean autoGenerateSequence = !autoGenerateId && idText.endsWith("-*");
+    boolean autoGenerate = autoGenerateId || autoGenerateSequence;
     BigInteger millisecondsTime = null;
     StreamId parsedId = null;
     try {
-      if (autoGenerateSequence) {
+      if (autoGenerateId) {
+        millisecondsTime = BigInteger.valueOf(System.currentTimeMillis());
+      } else if (autoGenerateSequence) {
         millisecondsTime = StreamId.parseMillisecondsTime(
             idText.substring(0, idText.length() - 2));
       } else {
@@ -224,7 +228,7 @@ public class Main {
       writeError("Invalid stream ID specified as stream command argument", outputStream);
       return;
     }
-    if (!autoGenerateSequence
+    if (!autoGenerate
         && parsedId.millisecondsTime.signum() == 0
         && parsedId.sequenceNumber.signum() == 0) {
       writeError("The ID specified in XADD must be greater than 0-0", outputStream);
@@ -238,7 +242,7 @@ public class Main {
     AtomicReference<StreamId> acceptedId = new AtomicReference<>();
     STREAMS.compute(key, (ignored, entries) -> {
       List<StreamEntry> updatedEntries = entries == null ? new ArrayList<>() : entries;
-      StreamId entryId = autoGenerateSequence
+      StreamId entryId = autoGenerate
           ? StreamId.withNextSequence(requestedMillisecondsTime, updatedEntries)
           : requestedId;
       if (!updatedEntries.isEmpty()
@@ -254,7 +258,7 @@ public class Main {
       writeError(error.get(), outputStream);
       return;
     }
-    byte[] responseId = autoGenerateSequence
+    byte[] responseId = autoGenerate
         ? acceptedId.get().toString().getBytes(StandardCharsets.US_ASCII)
         : id;
     writeBulkString(responseId, outputStream);
