@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class Main {
   private static final Map<ByteArrayKey, StoredValue> STORE = new ConcurrentHashMap<>();
@@ -133,15 +134,59 @@ public class Main {
       }
     } else if ("RPUSH".equals(command)) {
       writeRpushResponse(arguments, outputStream);
+    } else if ("LRANGE".equals(command) && arguments.size() == 4) {
+      writeLrangeResponse(arguments, outputStream);
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
       writeError("wrong number of arguments for 'echo' command", outputStream);
     } else if ("GET".equals(command)) {
       writeError("wrong number of arguments for 'get' command", outputStream);
+    } else if ("LRANGE".equals(command)) {
+      writeError("wrong number of arguments for 'lrange' command", outputStream);
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
     }
+  }
+
+  private static void writeLrangeResponse(List<byte[]> arguments, OutputStream outputStream)
+      throws IOException {
+    long start;
+    long stop;
+    try {
+      start = Long.parseLong(new String(arguments.get(2), StandardCharsets.US_ASCII));
+      stop = Long.parseLong(new String(arguments.get(3), StandardCharsets.US_ASCII));
+    } catch (NumberFormatException e) {
+      writeError("value is not an integer or out of range", outputStream);
+      return;
+    }
+    if (start < 0 || stop < 0) {
+      writeError("value is not an integer or out of range", outputStream);
+      return;
+    }
+
+    List<byte[]> list = snapshotList(new ByteArrayKey(arguments.get(1)));
+    if (list == null || start >= list.size() || start > stop) {
+      outputStream.write("*0\r\n".getBytes(StandardCharsets.US_ASCII));
+      return;
+    }
+
+    int firstIndex = (int) start;
+    int lastIndex = (int) Math.min(stop, list.size() - 1L);
+    outputStream.write(("*" + (lastIndex - firstIndex + 1) + "\r\n")
+        .getBytes(StandardCharsets.US_ASCII));
+    for (int i = firstIndex; i <= lastIndex; i++) {
+      writeBulkString(list.get(i), outputStream);
+    }
+  }
+
+  private static List<byte[]> snapshotList(ByteArrayKey key) {
+    AtomicReference<List<byte[]>> snapshot = new AtomicReference<>();
+    LISTS.computeIfPresent(key, (ignored, list) -> {
+      snapshot.set(new ArrayList<>(list));
+      return list;
+    });
+    return snapshot.get();
   }
 
   private static void writeRpushResponse(List<byte[]> arguments, OutputStream outputStream)
