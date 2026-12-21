@@ -13,9 +13,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class Main {
   private static final Map<ByteArrayKey, StoredValue> STORE = new ConcurrentHashMap<>();
+  private static final Map<ByteArrayKey, List<byte[]>> LISTS = new ConcurrentHashMap<>();
 
   public static void main(String[] args) throws IOException {
     System.out.println("Logs from your program will appear here!");
@@ -129,6 +131,8 @@ public class Main {
       } else {
         writeBulkString(storedValue.value, outputStream);
       }
+    } else if ("RPUSH".equals(command)) {
+      writeRpushResponse(arguments, outputStream);
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
@@ -138,6 +142,26 @@ public class Main {
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
     }
+  }
+
+  private static void writeRpushResponse(List<byte[]> arguments, OutputStream outputStream)
+      throws IOException {
+    if (arguments.size() < 3) {
+      writeError("wrong number of arguments for 'rpush' command", outputStream);
+      return;
+    }
+
+    ByteArrayKey key = new ByteArrayKey(arguments.get(1));
+    AtomicInteger listLength = new AtomicInteger();
+    LISTS.compute(key, (ignored, list) -> {
+      List<byte[]> updatedList = list == null ? new ArrayList<>() : list;
+      for (int i = 2; i < arguments.size(); i++) {
+        updatedList.add(arguments.get(i));
+      }
+      listLength.set(updatedList.size());
+      return updatedList;
+    });
+    outputStream.write((":" + listLength.get() + "\r\n").getBytes(StandardCharsets.US_ASCII));
   }
 
   private static void writeSetResponse(List<byte[]> arguments, OutputStream outputStream)
