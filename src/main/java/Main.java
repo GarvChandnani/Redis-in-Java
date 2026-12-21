@@ -142,7 +142,8 @@ public class Main {
       List<byte[]> list = snapshotList(new ByteArrayKey(arguments.get(1)));
       outputStream.write((":" + (list == null ? 0 : list.size()) + "\r\n")
           .getBytes(StandardCharsets.US_ASCII));
-    } else if ("LPOP".equals(command) && arguments.size() == 2) {
+    } else if ("LPOP".equals(command)
+        && (arguments.size() == 2 || arguments.size() == 3)) {
       writeLpopResponse(arguments, outputStream);
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
@@ -163,21 +164,44 @@ public class Main {
 
   private static void writeLpopResponse(List<byte[]> arguments, OutputStream outputStream)
       throws IOException {
-    ByteArrayKey key = new ByteArrayKey(arguments.get(1));
-    AtomicReference<byte[]> poppedValue = new AtomicReference<>();
-    LISTS.computeIfPresent(key, (ignored, list) -> {
-      if (list.isEmpty()) {
-        return null;
+    boolean returnArray = arguments.size() == 3;
+    long requestedCount = 1;
+    if (returnArray) {
+      try {
+        requestedCount = Long.parseLong(new String(arguments.get(2), StandardCharsets.US_ASCII));
+      } catch (NumberFormatException e) {
+        writeError("value is not an integer or out of range", outputStream);
+        return;
       }
-      poppedValue.set(list.remove(0));
+      if (requestedCount < 0) {
+        writeError("value is not an integer or out of range", outputStream);
+        return;
+      }
+    }
+    long countToPop = requestedCount;
+
+    ByteArrayKey key = new ByteArrayKey(arguments.get(1));
+    AtomicReference<List<byte[]>> poppedValues = new AtomicReference<>(new ArrayList<>());
+    LISTS.computeIfPresent(key, (ignored, list) -> {
+      int count = (int) Math.min(countToPop, list.size());
+      List<byte[]> removed = new ArrayList<>(count);
+      for (int i = 0; i < count; i++) {
+        removed.add(list.remove(0));
+      }
+      poppedValues.set(removed);
       return list.isEmpty() ? null : list;
     });
 
-    byte[] value = poppedValue.get();
-    if (value == null) {
+    List<byte[]> removed = poppedValues.get();
+    if (returnArray) {
+      outputStream.write(("*" + removed.size() + "\r\n").getBytes(StandardCharsets.US_ASCII));
+      for (byte[] value : removed) {
+        writeBulkString(value, outputStream);
+      }
+    } else if (removed.isEmpty()) {
       outputStream.write("$-1\r\n".getBytes(StandardCharsets.US_ASCII));
     } else {
-      writeBulkString(value, outputStream);
+      writeBulkString(removed.get(0), outputStream);
     }
   }
 
