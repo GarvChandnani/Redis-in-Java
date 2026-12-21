@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -17,6 +18,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class Main {
   private static final Map<ByteArrayKey, StoredValue> STORE = new ConcurrentHashMap<>();
@@ -207,12 +209,34 @@ public class Main {
 
     ByteArrayKey key = new ByteArrayKey(arguments.get(1));
     byte[] id = arguments.get(2);
+    StreamId parsedId;
+    try {
+      parsedId = StreamId.parse(id);
+    } catch (NumberFormatException e) {
+      writeError("Invalid stream ID specified as stream command argument", outputStream);
+      return;
+    }
+    if (parsedId.millisecondsTime.signum() == 0 && parsedId.sequenceNumber.signum() == 0) {
+      writeError("The ID specified in XADD must be greater than 0-0", outputStream);
+      return;
+    }
+
     List<byte[]> fields = new ArrayList<>(arguments.subList(3, arguments.size()));
+    AtomicReference<String> error = new AtomicReference<>();
     STREAMS.compute(key, (ignored, entries) -> {
       List<StreamEntry> updatedEntries = entries == null ? new ArrayList<>() : entries;
-      updatedEntries.add(new StreamEntry(id, fields));
+      if (!updatedEntries.isEmpty()
+          && parsedId.compareTo(updatedEntries.get(updatedEntries.size() - 1).id) <= 0) {
+        error.set("The ID specified in XADD is equal or smaller than the target stream top item");
+        return entries;
+      }
+      updatedEntries.add(new StreamEntry(parsedId, fields));
       return updatedEntries;
     });
+    if (error.get() != null) {
+      writeError(error.get(), outputStream);
+      return;
+    }
     writeBulkString(id, outputStream);
   }
 
@@ -476,12 +500,51 @@ public class Main {
   }
 
   private static final class StreamEntry {
-    private final byte[] id;
+    private final StreamId id;
     private final List<byte[]> fields;
 
-    private StreamEntry(byte[] id, List<byte[]> fields) {
-      this.id = id.clone();
+    private StreamEntry(StreamId id, List<byte[]> fields) {
+      this.id = id;
       this.fields = new ArrayList<>(fields);
+    }
+  }
+
+  private static final class StreamId implements Comparable<StreamId> {
+    private final BigInteger millisecondsTime;
+    private final BigInteger sequenceNumber;
+
+    private StreamId(BigInteger millisecondsTime, BigInteger sequenceNumber) {
+      this.millisecondsTime = millisecondsTime;
+      this.sequenceNumber = sequenceNumber;
+    }
+
+    private static StreamId parse(byte[] id) {
+      String text = new String(id, StandardCharsets.US_ASCII);
+      int separator = text.indexOf('-');
+      if (separator <= 0 || separator != text.lastIndexOf('-') || separator == text.length() - 1) {
+        throw new NumberFormatException("Invalid stream ID");
+      }
+      String millisecondsTime = text.substring(0, separator);
+      String sequenceNumber = text.substring(separator + 1);
+      if (!containsOnlyDigits(millisecondsTime) || !containsOnlyDigits(sequenceNumber)) {
+        throw new NumberFormatException("Invalid stream ID");
+      }
+      return new StreamId(new BigInteger(millisecondsTime), new BigInteger(sequenceNumber));
+    }
+
+    private static boolean containsOnlyDigits(String value) {
+      for (int i = 0; i < value.length(); i++) {
+        if (value.charAt(i) < '0' || value.charAt(i) > '9') {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    @Override
+    public int compareTo(StreamId other) {
+      int timeComparison = millisecondsTime.compareTo(other.millisecondsTime);
+      return timeComparison != 0 ? timeComparison : sequenceNumber.compareTo(other.sequenceNumber);
     }
   }
 
