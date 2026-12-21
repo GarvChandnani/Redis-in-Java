@@ -12,9 +12,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 public class Main {
-  private static final Map<ByteArrayKey, byte[]> STORE = new ConcurrentHashMap<>();
+  private static final Map<ByteArrayKey, StoredValue> STORE = new ConcurrentHashMap<>();
 
   public static void main(String[] args) throws IOException {
     System.out.println("Logs from your program will appear here!");
@@ -115,27 +116,71 @@ public class Main {
       outputStream.write("+PONG\r\n".getBytes(StandardCharsets.US_ASCII));
     } else if ("ECHO".equals(command) && arguments.size() == 2) {
       writeBulkString(arguments.get(1), outputStream);
-    } else if ("SET".equals(command) && arguments.size() == 3) {
-      STORE.put(new ByteArrayKey(arguments.get(1)), arguments.get(2));
-      outputStream.write("+OK\r\n".getBytes(StandardCharsets.US_ASCII));
+    } else if ("SET".equals(command)) {
+      writeSetResponse(arguments, outputStream);
     } else if ("GET".equals(command) && arguments.size() == 2) {
-      byte[] value = STORE.get(new ByteArrayKey(arguments.get(1)));
-      if (value == null) {
+      ByteArrayKey key = new ByteArrayKey(arguments.get(1));
+      StoredValue storedValue = STORE.get(key);
+      if (storedValue == null || storedValue.isExpired(System.nanoTime())) {
+        if (storedValue != null) {
+          STORE.remove(key, storedValue);
+        }
         outputStream.write("$-1\r\n".getBytes(StandardCharsets.US_ASCII));
       } else {
-        writeBulkString(value, outputStream);
+        writeBulkString(storedValue.value, outputStream);
       }
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
       writeError("wrong number of arguments for 'echo' command", outputStream);
-    } else if ("SET".equals(command)) {
-      writeError("wrong number of arguments for 'set' command", outputStream);
     } else if ("GET".equals(command)) {
       writeError("wrong number of arguments for 'get' command", outputStream);
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
     }
+  }
+
+  private static void writeSetResponse(List<byte[]> arguments, OutputStream outputStream)
+      throws IOException {
+    if (arguments.size() != 3 && arguments.size() != 5) {
+      writeError("wrong number of arguments for 'set' command", outputStream);
+      return;
+    }
+
+    boolean hasExpiry = arguments.size() == 5;
+    long expiryNanos = 0;
+    if (hasExpiry) {
+      String option = new String(arguments.get(3), StandardCharsets.US_ASCII);
+      if (!"PX".equalsIgnoreCase(option)) {
+        writeError("syntax error", outputStream);
+        return;
+      }
+
+      String expiry = new String(arguments.get(4), StandardCharsets.US_ASCII);
+      long expiryMillis;
+      try {
+        expiryMillis = Long.parseLong(expiry);
+      } catch (NumberFormatException e) {
+        writeError("invalid expire time in 'set' command", outputStream);
+        return;
+      }
+      if (expiryMillis <= 0) {
+        writeError("invalid expire time in 'set' command", outputStream);
+        return;
+      }
+
+      long expiryDurationNanos = TimeUnit.MILLISECONDS.toNanos(expiryMillis);
+      if (expiryDurationNanos == Long.MAX_VALUE) {
+        hasExpiry = false;
+      } else {
+        expiryNanos = System.nanoTime() + expiryDurationNanos;
+      }
+    }
+
+    STORE.put(
+        new ByteArrayKey(arguments.get(1)),
+        new StoredValue(arguments.get(2), hasExpiry, expiryNanos));
+    outputStream.write("+OK\r\n".getBytes(StandardCharsets.US_ASCII));
   }
 
   private static void writeBulkString(byte[] value, OutputStream outputStream) throws IOException {
@@ -146,6 +191,22 @@ public class Main {
 
   private static void writeError(String message, OutputStream outputStream) throws IOException {
     outputStream.write(("-ERR " + message + "\r\n").getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static final class StoredValue {
+    private final byte[] value;
+    private final boolean hasExpiry;
+    private final long expiryNanos;
+
+    private StoredValue(byte[] value, boolean hasExpiry, long expiryNanos) {
+      this.value = value;
+      this.hasExpiry = hasExpiry;
+      this.expiryNanos = expiryNanos;
+    }
+
+    private boolean isExpired(long nowNanos) {
+      return hasExpiry && nowNanos - expiryNanos >= 0;
+    }
   }
 
   private static final class ByteArrayKey {
