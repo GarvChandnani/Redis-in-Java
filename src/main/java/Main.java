@@ -149,6 +149,8 @@ public class Main {
       writeLpopResponse(arguments, outputStream);
     } else if ("BLPOP".equals(command) && arguments.size() == 3) {
       writeBlpopResponse(arguments, outputStream);
+    } else if ("TYPE".equals(command) && arguments.size() == 2) {
+      writeTypeResponse(arguments.get(1), outputStream);
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
@@ -163,9 +165,29 @@ public class Main {
       writeError("wrong number of arguments for 'lpop' command", outputStream);
     } else if ("BLPOP".equals(command)) {
       writeError("wrong number of arguments for 'blpop' command", outputStream);
+    } else if ("TYPE".equals(command)) {
+      writeError("wrong number of arguments for 'type' command", outputStream);
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
     }
+  }
+
+  private static void writeTypeResponse(byte[] rawKey, OutputStream outputStream)
+      throws IOException {
+    ByteArrayKey key = new ByteArrayKey(rawKey);
+    StoredValue storedValue = STORE.get(key);
+    String type = "none";
+    if (storedValue != null) {
+      if (storedValue.isExpired(System.nanoTime())) {
+        STORE.remove(key, storedValue);
+      } else {
+        type = "string";
+      }
+    }
+    if ("none".equals(type) && LISTS.containsKey(key)) {
+      type = "list";
+    }
+    outputStream.write(("+" + type + "\r\n").getBytes(StandardCharsets.US_ASCII));
   }
 
   private static void writeLpopResponse(List<byte[]> arguments, OutputStream outputStream)
