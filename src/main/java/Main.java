@@ -6,19 +6,19 @@ import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 public class Main {
   private static final Map<ByteArrayKey, StoredValue> STORE = new ConcurrentHashMap<>();
-  private static final Map<ByteArrayKey, List<byte[]>> LISTS = new ConcurrentHashMap<>();
+  private static final Map<ByteArrayKey, ListState> LISTS = new ConcurrentHashMap<>();
 
   public static void main(String[] args) throws IOException {
     System.out.println("Logs from your program will appear here!");
@@ -145,6 +145,8 @@ public class Main {
     } else if ("LPOP".equals(command)
         && (arguments.size() == 2 || arguments.size() == 3)) {
       writeLpopResponse(arguments, outputStream);
+    } else if ("BLPOP".equals(command) && arguments.size() == 3) {
+      writeBlpopResponse(arguments, outputStream);
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
@@ -157,6 +159,8 @@ public class Main {
       writeError("wrong number of arguments for 'llen' command", outputStream);
     } else if ("LPOP".equals(command)) {
       writeError("wrong number of arguments for 'lpop' command", outputStream);
+    } else if ("BLPOP".equals(command)) {
+      writeError("wrong number of arguments for 'blpop' command", outputStream);
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
     }
@@ -180,19 +184,16 @@ public class Main {
     }
     long countToPop = requestedCount;
 
-    ByteArrayKey key = new ByteArrayKey(arguments.get(1));
-    AtomicReference<List<byte[]>> poppedValues = new AtomicReference<>(new ArrayList<>());
-    LISTS.computeIfPresent(key, (ignored, list) -> {
-      int count = (int) Math.min(countToPop, list.size());
-      List<byte[]> removed = new ArrayList<>(count);
-      for (int i = 0; i < count; i++) {
-        removed.add(list.remove(0));
+    List<byte[]> removed = new ArrayList<>();
+    ListState state = LISTS.get(new ByteArrayKey(arguments.get(1)));
+    if (state != null) {
+      synchronized (state) {
+        int count = (int) Math.min(countToPop, state.values.size());
+        removed.addAll(state.values.subList(0, count));
+        state.values.subList(0, count).clear();
       }
-      poppedValues.set(removed);
-      return list.isEmpty() ? null : list;
-    });
+    }
 
-    List<byte[]> removed = poppedValues.get();
     if (returnArray) {
       outputStream.write(("*" + removed.size() + "\r\n").getBytes(StandardCharsets.US_ASCII));
       for (byte[] value : removed) {
@@ -202,6 +203,54 @@ public class Main {
       outputStream.write("$-1\r\n".getBytes(StandardCharsets.US_ASCII));
     } else {
       writeBulkString(removed.get(0), outputStream);
+    }
+  }
+
+  private static void writeBlpopResponse(List<byte[]> arguments, OutputStream outputStream)
+      throws IOException {
+    double timeoutSeconds;
+    try {
+      timeoutSeconds = Double.parseDouble(
+          new String(arguments.get(2), StandardCharsets.US_ASCII));
+    } catch (NumberFormatException e) {
+      writeError("timeout is not a float or out of range", outputStream);
+      return;
+    }
+    if (timeoutSeconds != 0) {
+      writeError("only an indefinite timeout is supported for BLPOP", outputStream);
+      return;
+    }
+
+    byte[] value = waitForListValue(new ByteArrayKey(arguments.get(1)));
+    outputStream.write("*2\r\n".getBytes(StandardCharsets.US_ASCII));
+    writeBulkString(arguments.get(1), outputStream);
+    writeBulkString(value, outputStream);
+  }
+
+  private static byte[] waitForListValue(ByteArrayKey key) throws IOException {
+    ListState state = LISTS.computeIfAbsent(key, ignored -> new ListState());
+    synchronized (state) {
+      dispatchWaitingClients(state);
+      if (state.waiters.isEmpty() && !state.values.isEmpty()) {
+        return state.values.remove(0);
+      }
+
+      BlockingWaiter waiter = new BlockingWaiter();
+      state.waiters.addLast(waiter);
+      while (!waiter.completed) {
+        try {
+          state.wait();
+        } catch (InterruptedException e) {
+          if (waiter.completed) {
+            Thread.currentThread().interrupt();
+            return waiter.value;
+          }
+          state.waiters.remove(waiter);
+          Thread.currentThread().interrupt();
+          throw new IOException("BLPOP interrupted while waiting for an element", e);
+        }
+      }
+      return waiter.value;
     }
   }
 
@@ -244,12 +293,13 @@ public class Main {
   }
 
   private static List<byte[]> snapshotList(ByteArrayKey key) {
-    AtomicReference<List<byte[]>> snapshot = new AtomicReference<>();
-    LISTS.computeIfPresent(key, (ignored, list) -> {
-      snapshot.set(new ArrayList<>(list));
-      return list;
-    });
-    return snapshot.get();
+    ListState state = LISTS.get(key);
+    if (state == null) {
+      return null;
+    }
+    synchronized (state) {
+      return new ArrayList<>(state.values);
+    }
   }
 
   private static void writePushResponse(
@@ -261,20 +311,29 @@ public class Main {
     }
 
     ByteArrayKey key = new ByteArrayKey(arguments.get(1));
-    AtomicInteger listLength = new AtomicInteger();
-    LISTS.compute(key, (ignored, list) -> {
-      List<byte[]> updatedList = list == null ? new ArrayList<>() : list;
+    ListState state = LISTS.computeIfAbsent(key, ignored -> new ListState());
+    int listLength;
+    synchronized (state) {
       for (int i = 2; i < arguments.size(); i++) {
         if (pushToHead) {
-          updatedList.add(0, arguments.get(i));
+          state.values.add(0, arguments.get(i));
         } else {
-          updatedList.add(arguments.get(i));
+          state.values.add(arguments.get(i));
         }
       }
-      listLength.set(updatedList.size());
-      return updatedList;
-    });
-    outputStream.write((":" + listLength.get() + "\r\n").getBytes(StandardCharsets.US_ASCII));
+      listLength = state.values.size();
+      dispatchWaitingClients(state);
+      state.notifyAll();
+    }
+    outputStream.write((":" + listLength + "\r\n").getBytes(StandardCharsets.US_ASCII));
+  }
+
+  private static void dispatchWaitingClients(ListState state) {
+    while (!state.waiters.isEmpty() && !state.values.isEmpty()) {
+      BlockingWaiter waiter = state.waiters.removeFirst();
+      waiter.value = state.values.remove(0);
+      waiter.completed = true;
+    }
   }
 
   private static void writeSetResponse(List<byte[]> arguments, OutputStream outputStream)
@@ -328,6 +387,16 @@ public class Main {
 
   private static void writeError(String message, OutputStream outputStream) throws IOException {
     outputStream.write(("-ERR " + message + "\r\n").getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static final class ListState {
+    private final List<byte[]> values = new ArrayList<>();
+    private final Deque<BlockingWaiter> waiters = new ArrayDeque<>();
+  }
+
+  private static final class BlockingWaiter {
+    private byte[] value;
+    private boolean completed;
   }
 
   private static final class StoredValue {
