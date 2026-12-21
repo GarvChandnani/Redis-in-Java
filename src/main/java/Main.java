@@ -160,19 +160,26 @@ public class Main {
       writeError("value is not an integer or out of range", outputStream);
       return;
     }
-    if (start < 0 || stop < 0) {
-      writeError("value is not an integer or out of range", outputStream);
+    List<byte[]> list = snapshotList(new ByteArrayKey(arguments.get(1)));
+    if (list == null) {
+      outputStream.write("*0\r\n".getBytes(StandardCharsets.US_ASCII));
       return;
     }
 
-    List<byte[]> list = snapshotList(new ByteArrayKey(arguments.get(1)));
-    if (list == null || start >= list.size() || start > stop) {
+    long listLength = list.size();
+    if (start < 0) {
+      start = Math.max(start + listLength, 0);
+    }
+    if (stop < 0) {
+      stop = Math.max(stop + listLength, 0);
+    }
+    if (start >= listLength || start > stop) {
       outputStream.write("*0\r\n".getBytes(StandardCharsets.US_ASCII));
       return;
     }
 
     int firstIndex = (int) start;
-    int lastIndex = (int) Math.min(stop, list.size() - 1L);
+    int lastIndex = (int) Math.min(stop, listLength - 1);
     outputStream.write(("*" + (lastIndex - firstIndex + 1) + "\r\n")
         .getBytes(StandardCharsets.US_ASCII));
     for (int i = firstIndex; i <= lastIndex; i++) {
