@@ -209,35 +209,55 @@ public class Main {
 
     ByteArrayKey key = new ByteArrayKey(arguments.get(1));
     byte[] id = arguments.get(2);
-    StreamId parsedId;
+    String idText = new String(id, StandardCharsets.US_ASCII);
+    boolean autoGenerateSequence = idText.endsWith("-*");
+    BigInteger millisecondsTime = null;
+    StreamId parsedId = null;
     try {
-      parsedId = StreamId.parse(id);
+      if (autoGenerateSequence) {
+        millisecondsTime = StreamId.parseMillisecondsTime(
+            idText.substring(0, idText.length() - 2));
+      } else {
+        parsedId = StreamId.parse(id);
+      }
     } catch (NumberFormatException e) {
       writeError("Invalid stream ID specified as stream command argument", outputStream);
       return;
     }
-    if (parsedId.millisecondsTime.signum() == 0 && parsedId.sequenceNumber.signum() == 0) {
+    if (!autoGenerateSequence
+        && parsedId.millisecondsTime.signum() == 0
+        && parsedId.sequenceNumber.signum() == 0) {
       writeError("The ID specified in XADD must be greater than 0-0", outputStream);
       return;
     }
+    BigInteger requestedMillisecondsTime = millisecondsTime;
+    StreamId requestedId = parsedId;
 
     List<byte[]> fields = new ArrayList<>(arguments.subList(3, arguments.size()));
     AtomicReference<String> error = new AtomicReference<>();
+    AtomicReference<StreamId> acceptedId = new AtomicReference<>();
     STREAMS.compute(key, (ignored, entries) -> {
       List<StreamEntry> updatedEntries = entries == null ? new ArrayList<>() : entries;
+      StreamId entryId = autoGenerateSequence
+          ? StreamId.withNextSequence(requestedMillisecondsTime, updatedEntries)
+          : requestedId;
       if (!updatedEntries.isEmpty()
-          && parsedId.compareTo(updatedEntries.get(updatedEntries.size() - 1).id) <= 0) {
+          && entryId.compareTo(updatedEntries.get(updatedEntries.size() - 1).id) <= 0) {
         error.set("The ID specified in XADD is equal or smaller than the target stream top item");
         return entries;
       }
-      updatedEntries.add(new StreamEntry(parsedId, fields));
+      updatedEntries.add(new StreamEntry(entryId, fields));
+      acceptedId.set(entryId);
       return updatedEntries;
     });
     if (error.get() != null) {
       writeError(error.get(), outputStream);
       return;
     }
-    writeBulkString(id, outputStream);
+    byte[] responseId = autoGenerateSequence
+        ? acceptedId.get().toString().getBytes(StandardCharsets.US_ASCII)
+        : id;
+    writeBulkString(responseId, outputStream);
   }
 
   private static void writeLpopResponse(List<byte[]> arguments, OutputStream outputStream)
@@ -518,6 +538,20 @@ public class Main {
       this.sequenceNumber = sequenceNumber;
     }
 
+    private static StreamId withNextSequence(
+        BigInteger millisecondsTime, List<StreamEntry> entries) {
+      BigInteger sequenceNumber = millisecondsTime.signum() == 0
+          ? BigInteger.ONE
+          : BigInteger.ZERO;
+      if (!entries.isEmpty()) {
+        StreamId lastId = entries.get(entries.size() - 1).id;
+        if (millisecondsTime.equals(lastId.millisecondsTime)) {
+          sequenceNumber = lastId.sequenceNumber.add(BigInteger.ONE);
+        }
+      }
+      return new StreamId(millisecondsTime, sequenceNumber);
+    }
+
     private static StreamId parse(byte[] id) {
       String text = new String(id, StandardCharsets.US_ASCII);
       int separator = text.indexOf('-');
@@ -526,10 +560,17 @@ public class Main {
       }
       String millisecondsTime = text.substring(0, separator);
       String sequenceNumber = text.substring(separator + 1);
-      if (!containsOnlyDigits(millisecondsTime) || !containsOnlyDigits(sequenceNumber)) {
+      if (!containsOnlyDigits(sequenceNumber)) {
         throw new NumberFormatException("Invalid stream ID");
       }
-      return new StreamId(new BigInteger(millisecondsTime), new BigInteger(sequenceNumber));
+      return new StreamId(parseMillisecondsTime(millisecondsTime), new BigInteger(sequenceNumber));
+    }
+
+    private static BigInteger parseMillisecondsTime(String value) {
+      if (!containsOnlyDigits(value)) {
+        throw new NumberFormatException("Invalid stream ID");
+      }
+      return new BigInteger(value);
     }
 
     private static boolean containsOnlyDigits(String value) {
@@ -545,6 +586,11 @@ public class Main {
     public int compareTo(StreamId other) {
       int timeComparison = millisecondsTime.compareTo(other.millisecondsTime);
       return timeComparison != 0 ? timeComparison : sequenceNumber.compareTo(other.sequenceNumber);
+    }
+
+    @Override
+    public String toString() {
+      return millisecondsTime + "-" + sequenceNumber;
     }
   }
 
