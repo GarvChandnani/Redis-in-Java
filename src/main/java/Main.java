@@ -142,6 +142,8 @@ public class Main {
       List<byte[]> list = snapshotList(new ByteArrayKey(arguments.get(1)));
       outputStream.write((":" + (list == null ? 0 : list.size()) + "\r\n")
           .getBytes(StandardCharsets.US_ASCII));
+    } else if ("LPOP".equals(command) && arguments.size() == 2) {
+      writeLpopResponse(arguments, outputStream);
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
@@ -152,8 +154,30 @@ public class Main {
       writeError("wrong number of arguments for 'lrange' command", outputStream);
     } else if ("LLEN".equals(command)) {
       writeError("wrong number of arguments for 'llen' command", outputStream);
+    } else if ("LPOP".equals(command)) {
+      writeError("wrong number of arguments for 'lpop' command", outputStream);
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
+    }
+  }
+
+  private static void writeLpopResponse(List<byte[]> arguments, OutputStream outputStream)
+      throws IOException {
+    ByteArrayKey key = new ByteArrayKey(arguments.get(1));
+    AtomicReference<byte[]> poppedValue = new AtomicReference<>();
+    LISTS.computeIfPresent(key, (ignored, list) -> {
+      if (list.isEmpty()) {
+        return null;
+      }
+      poppedValue.set(list.remove(0));
+      return list.isEmpty() ? null : list;
+    });
+
+    byte[] value = poppedValue.get();
+    if (value == null) {
+      outputStream.write("$-1\r\n".getBytes(StandardCharsets.US_ASCII));
+    } else {
+      writeBulkString(value, outputStream);
     }
   }
 
