@@ -355,13 +355,21 @@ public class Main {
     int streamCount = streamDataCount / 2;
     List<byte[]> keys = new ArrayList<>(streamCount);
     List<StreamId> startIds = new ArrayList<>(streamCount);
+    List<Boolean> startsAtLatest = new ArrayList<>(streamCount);
     for (int i = 0; i < streamCount; i++) {
       keys.add(arguments.get(dataStart + i));
-      try {
-        startIds.add(StreamId.parse(arguments.get(dataStart + streamCount + i)));
-      } catch (NumberFormatException e) {
-        writeError("Invalid stream ID specified as stream command argument", outputStream);
-        return;
+      byte[] rawId = arguments.get(dataStart + streamCount + i);
+      if ("$".equals(new String(rawId, StandardCharsets.US_ASCII))) {
+        startIds.add(new StreamId(BigInteger.ZERO, BigInteger.ZERO));
+        startsAtLatest.add(true);
+      } else {
+        try {
+          startIds.add(StreamId.parse(rawId));
+          startsAtLatest.add(false);
+        } catch (NumberFormatException e) {
+          writeError("Invalid stream ID specified as stream command argument", outputStream);
+          return;
+        }
       }
     }
 
@@ -374,6 +382,15 @@ public class Main {
     List<byte[]> matchingKeys = new ArrayList<>();
     List<List<StreamEntry>> matchingStreams = new ArrayList<>();
     synchronized (STREAM_MONITOR) {
+      for (int i = 0; i < streamCount; i++) {
+        if (startsAtLatest.get(i)) {
+          List<StreamEntry> entries = snapshotStream(new ByteArrayKey(keys.get(i)));
+          StreamId latestId = entries == null || entries.isEmpty()
+              ? new StreamId(BigInteger.ZERO, BigInteger.ZERO)
+              : entries.get(entries.size() - 1).id;
+          startIds.set(i, latestId);
+        }
+      }
       while (true) {
         matchingKeys.clear();
         matchingStreams.clear();
