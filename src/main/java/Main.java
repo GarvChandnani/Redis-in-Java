@@ -271,10 +271,11 @@ public class Main {
   private static void writeXrangeResponse(List<byte[]> arguments, OutputStream outputStream)
       throws IOException {
     StreamId start;
+    boolean unboundedEnd = "+".equals(new String(arguments.get(3), StandardCharsets.US_ASCII));
     StreamId end;
     try {
       start = StreamId.parseRangeBoundary(arguments.get(2), false);
-      end = StreamId.parseRangeBoundary(arguments.get(3), true);
+      end = unboundedEnd ? null : StreamId.parseRangeBoundary(arguments.get(3), true);
     } catch (NumberFormatException e) {
       writeError("Invalid stream ID specified as stream command argument", outputStream);
       return;
@@ -284,7 +285,8 @@ public class Main {
     List<StreamEntry> matchingEntries = new ArrayList<>();
     if (entries != null) {
       for (StreamEntry entry : entries) {
-        if (entry.id.compareTo(start) >= 0 && entry.id.compareTo(end) <= 0) {
+        if (entry.id.compareTo(start) >= 0
+            && (unboundedEnd || entry.id.compareTo(end) <= 0)) {
           matchingEntries.add(entry);
         }
       }
