@@ -24,6 +24,7 @@ public class Main {
   private static final Map<ByteArrayKey, StoredValue> STORE = new ConcurrentHashMap<>();
   private static final Map<ByteArrayKey, ListState> LISTS = new ConcurrentHashMap<>();
   private static final Map<ByteArrayKey, List<StreamEntry>> STREAMS = new ConcurrentHashMap<>();
+  private static final Object STREAM_MONITOR = new Object();
 
   public static void main(String[] args) throws IOException {
     System.out.println("Logs from your program will appear here!");
@@ -246,20 +247,25 @@ public class Main {
     List<byte[]> fields = new ArrayList<>(arguments.subList(3, arguments.size()));
     AtomicReference<String> error = new AtomicReference<>();
     AtomicReference<StreamId> acceptedId = new AtomicReference<>();
-    STREAMS.compute(key, (ignored, entries) -> {
-      List<StreamEntry> updatedEntries = entries == null ? new ArrayList<>() : entries;
-      StreamId entryId = autoGenerate
-          ? StreamId.withNextSequence(requestedMillisecondsTime, updatedEntries)
-          : requestedId;
-      if (!updatedEntries.isEmpty()
-          && entryId.compareTo(updatedEntries.get(updatedEntries.size() - 1).id) <= 0) {
-        error.set("The ID specified in XADD is equal or smaller than the target stream top item");
-        return entries;
+    synchronized (STREAM_MONITOR) {
+      STREAMS.compute(key, (ignored, entries) -> {
+        List<StreamEntry> updatedEntries = entries == null ? new ArrayList<>() : entries;
+        StreamId entryId = autoGenerate
+            ? StreamId.withNextSequence(requestedMillisecondsTime, updatedEntries)
+            : requestedId;
+        if (!updatedEntries.isEmpty()
+            && entryId.compareTo(updatedEntries.get(updatedEntries.size() - 1).id) <= 0) {
+          error.set("The ID specified in XADD is equal or smaller than the target stream top item");
+          return entries;
+        }
+        updatedEntries.add(new StreamEntry(entryId, fields));
+        acceptedId.set(entryId);
+        return updatedEntries;
+      });
+      if (error.get() == null) {
+        STREAM_MONITOR.notifyAll();
       }
-      updatedEntries.add(new StreamEntry(entryId, fields));
-      acceptedId.set(entryId);
-      return updatedEntries;
-    });
+    }
     if (error.get() != null) {
       writeError(error.get(), outputStream);
       return;
@@ -309,49 +315,106 @@ public class Main {
 
   private static void writeXreadResponse(List<byte[]> arguments, OutputStream outputStream)
       throws IOException {
-    if (arguments.size() < 4) {
-      writeError("wrong number of arguments for 'xread' command", outputStream);
-      return;
+    boolean blocking = false;
+    long timeoutMillis = 0;
+    int streamsKeywordIndex = 1;
+    if (arguments.size() > 1
+        && "BLOCK".equalsIgnoreCase(
+            new String(arguments.get(1), StandardCharsets.US_ASCII))) {
+      if (arguments.size() < 6) {
+        writeError("wrong number of arguments for 'xread' command", outputStream);
+        return;
+      }
+      blocking = true;
+      try {
+        timeoutMillis = Long.parseLong(
+            new String(arguments.get(2), StandardCharsets.US_ASCII));
+      } catch (NumberFormatException e) {
+        writeError("timeout is not an integer or out of range", outputStream);
+        return;
+      }
+      if (timeoutMillis < 0) {
+        writeError("timeout is negative", outputStream);
+        return;
+      }
+      streamsKeywordIndex = 3;
     }
-    if (!"STREAMS".equalsIgnoreCase(
-        new String(arguments.get(1), StandardCharsets.US_ASCII))) {
+    if (arguments.size() <= streamsKeywordIndex
+        || !"STREAMS".equalsIgnoreCase(
+            new String(arguments.get(streamsKeywordIndex), StandardCharsets.US_ASCII))) {
       writeError("syntax error", outputStream);
       return;
     }
 
-    int streamDataCount = arguments.size() - 2;
-    if (streamDataCount % 2 != 0) {
+    int dataStart = streamsKeywordIndex + 1;
+    int streamDataCount = arguments.size() - dataStart;
+    if (streamDataCount < 2 || streamDataCount % 2 != 0) {
       writeError("syntax error", outputStream);
       return;
     }
     int streamCount = streamDataCount / 2;
-
-    List<byte[]> matchingKeys = new ArrayList<>();
-    List<List<StreamEntry>> matchingStreams = new ArrayList<>();
+    List<byte[]> keys = new ArrayList<>(streamCount);
+    List<StreamId> startIds = new ArrayList<>(streamCount);
     for (int i = 0; i < streamCount; i++) {
-      StreamId start;
+      keys.add(arguments.get(dataStart + i));
       try {
-        start = StreamId.parse(arguments.get(2 + streamCount + i));
+        startIds.add(StreamId.parse(arguments.get(dataStart + streamCount + i)));
       } catch (NumberFormatException e) {
         writeError("Invalid stream ID specified as stream command argument", outputStream);
         return;
       }
+    }
 
-      byte[] rawKey = arguments.get(2 + i);
-      List<StreamEntry> entries = snapshotStream(new ByteArrayKey(rawKey));
-      List<StreamEntry> matchingEntries = new ArrayList<>();
-      if (entries != null) {
-        for (StreamEntry entry : entries) {
-          if (entry.id.compareTo(start) > 0) {
-            matchingEntries.add(entry);
+    long timeoutNanos = timeoutMillis == 0
+        ? 0
+        : timeoutMillis > Long.MAX_VALUE / 1_000_000L
+            ? Long.MAX_VALUE
+            : TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+    long startedAt = System.nanoTime();
+    List<byte[]> matchingKeys = new ArrayList<>();
+    List<List<StreamEntry>> matchingStreams = new ArrayList<>();
+    synchronized (STREAM_MONITOR) {
+      while (true) {
+        matchingKeys.clear();
+        matchingStreams.clear();
+        for (int i = 0; i < streamCount; i++) {
+          List<StreamEntry> entries = snapshotStream(new ByteArrayKey(keys.get(i)));
+          List<StreamEntry> matchingEntries = new ArrayList<>();
+          if (entries != null) {
+            for (StreamEntry entry : entries) {
+              if (entry.id.compareTo(startIds.get(i)) > 0) {
+                matchingEntries.add(entry);
+              }
+            }
+          }
+          if (!matchingEntries.isEmpty()) {
+            matchingKeys.add(keys.get(i));
+            matchingStreams.add(matchingEntries);
           }
         }
-      }
-      if (!matchingEntries.isEmpty()) {
-        matchingKeys.add(rawKey);
-        matchingStreams.add(matchingEntries);
+        if (!matchingStreams.isEmpty() || !blocking) {
+          break;
+        }
+        try {
+          if (timeoutNanos == 0) {
+            STREAM_MONITOR.wait();
+          } else {
+            long remainingNanos = timeoutNanos - (System.nanoTime() - startedAt);
+            if (remainingNanos <= 0) {
+              break;
+            }
+            long remainingMillis = TimeUnit.NANOSECONDS.toMillis(remainingNanos);
+            int remainingNanosPart = (int) (remainingNanos
+                - TimeUnit.MILLISECONDS.toNanos(remainingMillis));
+            STREAM_MONITOR.wait(remainingMillis, remainingNanosPart);
+          }
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IOException("XREAD interrupted while waiting for stream entries", e);
+        }
       }
     }
+
     if (matchingStreams.isEmpty()) {
       outputStream.write("*-1\r\n".getBytes(StandardCharsets.US_ASCII));
       return;
