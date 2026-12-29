@@ -620,6 +620,9 @@ public class Main {
 
     private static StreamId parseRangeBoundary(byte[] id, boolean isEnd) {
       String text = new String(id, StandardCharsets.US_ASCII);
+      if (!isEnd && "-".equals(text)) {
+        return new StreamId(BigInteger.ZERO, BigInteger.ZERO);
+      }
       if (text.indexOf('-') == -1) {
         BigInteger sequenceNumber = isEnd
             ? BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
