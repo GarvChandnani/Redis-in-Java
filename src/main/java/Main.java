@@ -158,6 +158,8 @@ public class Main {
       writeXaddResponse(arguments, outputStream);
     } else if ("XRANGE".equals(command) && arguments.size() == 4) {
       writeXrangeResponse(arguments, outputStream);
+    } else if ("XREAD".equals(command) && arguments.size() == 4) {
+      writeXreadResponse(arguments, outputStream);
     } else if ("PING".equals(command)) {
       writeError("wrong number of arguments for 'ping' command", outputStream);
     } else if ("ECHO".equals(command)) {
@@ -178,6 +180,8 @@ public class Main {
       writeError("wrong number of arguments for 'xadd' command", outputStream);
     } else if ("XRANGE".equals(command)) {
       writeError("wrong number of arguments for 'xrange' command", outputStream);
+    } else if ("XREAD".equals(command)) {
+      writeError("wrong number of arguments for 'xread' command", outputStream);
     } else {
       writeError("unknown command '" + command.toLowerCase(Locale.ROOT) + "'", outputStream);
     }
@@ -292,6 +296,51 @@ public class Main {
       }
     }
 
+    outputStream.write(("*" + matchingEntries.size() + "\r\n")
+        .getBytes(StandardCharsets.US_ASCII));
+    for (StreamEntry entry : matchingEntries) {
+      outputStream.write("*2\r\n".getBytes(StandardCharsets.US_ASCII));
+      writeBulkString(entry.id.toString().getBytes(StandardCharsets.US_ASCII), outputStream);
+      outputStream.write(("*" + entry.fields.size() + "\r\n")
+          .getBytes(StandardCharsets.US_ASCII));
+      for (byte[] field : entry.fields) {
+        writeBulkString(field, outputStream);
+      }
+    }
+  }
+
+  private static void writeXreadResponse(List<byte[]> arguments, OutputStream outputStream)
+      throws IOException {
+    if (!"STREAMS".equalsIgnoreCase(
+        new String(arguments.get(1), StandardCharsets.US_ASCII))) {
+      writeError("syntax error", outputStream);
+      return;
+    }
+
+    StreamId start;
+    try {
+      start = StreamId.parse(arguments.get(3));
+    } catch (NumberFormatException e) {
+      writeError("Invalid stream ID specified as stream command argument", outputStream);
+      return;
+    }
+
+    List<StreamEntry> entries = snapshotStream(new ByteArrayKey(arguments.get(2)));
+    List<StreamEntry> matchingEntries = new ArrayList<>();
+    if (entries != null) {
+      for (StreamEntry entry : entries) {
+        if (entry.id.compareTo(start) > 0) {
+          matchingEntries.add(entry);
+        }
+      }
+    }
+    if (matchingEntries.isEmpty()) {
+      outputStream.write("*-1\r\n".getBytes(StandardCharsets.US_ASCII));
+      return;
+    }
+
+    outputStream.write("*1\r\n*2\r\n".getBytes(StandardCharsets.US_ASCII));
+    writeBulkString(arguments.get(2), outputStream);
     outputStream.write(("*" + matchingEntries.size() + "\r\n")
         .getBytes(StandardCharsets.US_ASCII));
     for (StreamEntry entry : matchingEntries) {
